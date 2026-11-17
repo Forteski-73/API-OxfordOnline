@@ -203,7 +203,13 @@ namespace OxfordOnline.Services
                     "@grupooxford.com.br",
                     StringComparison.OrdinalIgnoreCase);
 
+                var badge = employee.Registration.ToString();
+
+                // id_badge e email são UNIQUE no banco: procura primeiro pelo crachá
+                // (identidade vinda do Sênior) e, se não achar, pelo e-mail.
                 var userAccount = await _context.UserAccount
+                    .FirstOrDefaultAsync(u => u.IdBadge == badge)
+                    ?? await _context.UserAccount
                     .FirstOrDefaultAsync(u => u.Email == normalizedEmail);
 
                 bool isNew = userAccount is null;
@@ -216,6 +222,16 @@ namespace OxfordOnline.Services
                     };
                     _context.UserAccount.Add(userAccount);
                 }
+                else if (!string.Equals(userAccount!.Email, normalizedEmail, StringComparison.OrdinalIgnoreCase))
+                {
+                    // Registro encontrado pelo crachá com e-mail diferente: atualiza o e-mail,
+                    // desde que nenhum outro registro já use o novo e-mail.
+                    bool emailInUse = await _context.UserAccount
+                        .AnyAsync(u => u.Email == normalizedEmail && u.Id != userAccount.Id);
+
+                    if (!emailInUse)
+                        userAccount.Email = normalizedEmail;
+                }
 
                 // Campos não-chave: sempre atualizados, seja inclusão ou alteração
                 userAccount!.Name       = employee.Name;
@@ -224,7 +240,7 @@ namespace OxfordOnline.Services
                 userAccount.Group       = employee.CostCenter?.Name;
                 userAccount.WorkShift   = employee.WorkShift?.Name;
                 userAccount.Phone       = employee.Phone;
-                userAccount.IdBadge     = employee.Registration.ToString();
+                userAccount.IdBadge     = badge;
                 userAccount.Branch      = employee.Headquarter?.CompanyName;
                 userAccount.AddLocation = employee.CostCenter?.Name;
 

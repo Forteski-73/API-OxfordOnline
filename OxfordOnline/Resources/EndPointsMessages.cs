@@ -50,13 +50,27 @@ namespace OxfordOnline.Resources
 
         // Quebras
         public const string BreakageNotFound = "Registro de quebra não encontrado.";
-        public const string BreakageMustStartPending = "Um novo registro de quebra deve iniciar com status PENDENTE.";
-        public const string BreakageInvalidTransition = "Não é permitido alterar o status de {0} para {1}.";
-        public const string BreakageWrittenOffCannotDelete = "Registro de quebra com status BAIXADO não pode ser excluído.";
-        public const string BreakageUserRequired = "O campo {0} é obrigatório nesta operação.";
+        public const string BreakageCreateOnly = "O POST de quebra só cria registros: breakageId deve ser 0. Use as ações do registro para alterá-lo.";
+        public const string BreakageNotInQueue = "Este registro não está na sua fila de aprovação.";
+        public const string BreakageChangedByOther = "O registro foi alterado por outro usuário.";
+        public const string BreakageUserNotIdentified = "Usuário não identificado no token.";
+        public const string BreakageUserNotFound = "Usuário do token não encontrado.";
+        public const string BreakageForbidden = "Usuário sem permissão para esta ação neste registro.";
+        public const string BreakageStoreOutOfScope = "Loja fora do escopo do usuário.";
+        public const string BreakageStoreInvalid = "Loja inexistente ou inativa.";
+        public const string BreakageQuantityInvalid = "A quantidade deve ser maior ou igual a 1.";
+        public const string BreakageFieldRequired = "O campo {0} é obrigatório.";
+        public const string BreakageFieldTooLong = "O campo {0} deve ter no máximo {1} caracteres.";
+        public const string BreakageReasonRequired = "O motivo é obrigatório e deve ter no mínimo 10 caracteres.";
+        public const string BreakageJustificationRequired = "A justificativa é obrigatória e deve ter no mínimo 10 caracteres.";
+        public const string BreakageNothingChanged = "Nenhum campo foi alterado.";
+        public const string BreakageWriteOffIdsRequired = "Informe ao menos um id para dar baixa.";
+        public const string BreakageInvalidStatus = "Status inválido: {0}.";
+        public const string BreakageInvalidDate = "Data inválida em {0}. Use o formato yyyy-MM-dd.";
         public const string LogErrorSavingBreakage = "Erro ao salvar registro de quebra.";
-        public const string LogErrorDeletingBreakage = "Erro ao excluir registro de quebra com id {BreakageId}.";
+        public const string LogErrorWriteOffBreakage = "Erro ao dar baixa no registro de quebra com id {BreakageId}.";
         public const string ErrorGettingBreakages = "Erro ao buscar registros de quebra.";
+        public const string ErrorGettingStores = "Erro ao buscar lojas.";
 
         // Default
         public const string Error = "Erro: %Error%";

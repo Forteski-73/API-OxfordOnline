@@ -1,155 +1,472 @@
+using Microsoft.EntityFrameworkCore.Query;
 using OxfordOnline.Models;
 using OxfordOnline.Models.Dto;
 using OxfordOnline.Models.Enums;
 using OxfordOnline.Repositories.Interfaces;
 using OxfordOnline.Resources;
+using OxfordOnline.Services.Interfaces;
+using System.Globalization;
+using System.Linq.Expressions;
 
 namespace OxfordOnline.Services
 {
-    // Violação do fluxo de status da quebra (HTTP 409). Tipo próprio para não ser confundido
-    // com as InvalidOperationException lançadas pelo EF em falhas de infraestrutura.
-    public class BreakageConflictException : Exception
-    {
-        public BreakageConflictException(string message) : base(message) { }
-    }
-
+    /// <summary>
+    /// Gestão de Quebras v2.1. Cada perfil só age na sua fila; as regras estão em
+    /// <see cref="BreakageTransitions"/>. Ordem de validação em toda ação:
+    /// 404 (registro) → 403 (perfil) → 403 (loja) → 409 (fila) → 422 (corpo) → update condicional (409).
+    /// Toda mudança grava o histórico na mesma transação.
+    /// </summary>
     public class BreakageService
     {
-        private readonly IBreakageRepository _breakageRepository;
+        private const int MaxTextLength = 500;
+        private const int MaxReasonLength = 200;
+        private const string FieldQuantity = "quantity";
+        private const string FieldPhotoUrl = "photo_url";
 
-        // Fluxo: PENDENTE -> APROVADO ou REJEITADO; APROVADO ou REJEITADO -> BAIXADO.
-        private static readonly Dictionary<BreakageStatus, BreakageStatus[]> _allowedTransitions = new()
-        {
-            [BreakageStatus.PENDENTE] = new[] { BreakageStatus.APROVADO, BreakageStatus.REJEITADO },
-            [BreakageStatus.APROVADO] = new[] { BreakageStatus.BAIXADO },
-            [BreakageStatus.REJEITADO] = new[] { BreakageStatus.BAIXADO },
-            [BreakageStatus.BAIXADO] = Array.Empty<BreakageStatus>(),
-        };
+        private const BreakageProfile ListProfiles = BreakageProfile.GerenteLoja | BreakageProfile.ControlesInternos;
+        private const BreakageProfile AnyProfile = BreakageProfile.Estoquista | ListProfiles;
 
-        public BreakageService(IBreakageRepository breakageRepository)
+        // Sem filtro de status, EXCLUIDO não é listado; só vem quando pedido explicitamente.
+        private static readonly BreakageStatus[] _defaultListStatuses =
+            Enum.GetValues<BreakageStatus>().Where(s => s != BreakageStatus.EXCLUIDO).ToArray();
+
+        private readonly IBreakageRepository _repository;
+        private readonly IBreakageAccessService _access;
+        private readonly ILogger<BreakageService> _logger;
+
+        public BreakageService(
+            IBreakageRepository repository,
+            IBreakageAccessService access,
+            ILogger<BreakageService> logger)
         {
-            _breakageRepository = breakageRepository;
+            _repository = repository;
+            _access = access;
+            _logger = logger;
         }
 
-        public async Task<List<BreakageRecord>> GetRecentBreakagesAsync() =>
-            await _breakageRepository.GetCreatedSinceAsync(DateTime.Now.AddMonths(-3));
+        // ===================== Consultas =====================
 
-        public async Task<(BreakageRecord Record, bool Created)> CreateOrUpdateBreakageAsync(BreakageRecordRequest request)
+        public async Task<List<StoreResponse>> GetStoresAsync()
         {
-            var created = request.BreakageId is null or 0;
-
-            var record = created
-                ? await CreateAsync(request)
-                : await UpdateAsync(request);
-
-            await _breakageRepository.SaveAsync();
-            return (record, created);
+            await RequireAnyProfileAsync(AnyProfile);
+            return await _repository.GetActiveStoresAsync(await _access.GetVisibleStoreIdsAsync());
         }
 
-        public async Task<bool> DeleteBreakageAsync(uint breakageId)
+        public async Task<List<BreakageResponse>> SearchAsync(string? status, string? storeId, string? dateFrom, string? dateTo)
         {
-            var record = await _breakageRepository.GetByIdAsync(breakageId);
-            if (record == null) return false;
+            // ESTOQUISTA não tem listas.
+            await RequireAnyProfileAsync(ListProfiles);
 
-            // Um registro BAIXADO já movimentou o estoque: excluí-lo apagaria o histórico da baixa.
-            if (record.Status == BreakageStatus.BAIXADO)
-                throw new BreakageConflictException(EndPointsMessages.BreakageWrittenOffCannotDelete);
+            IReadOnlyCollection<BreakageStatus> statuses = ParseStatuses(status) ?? (IReadOnlyCollection<BreakageStatus>)_defaultListStatuses;
+            var from = ParseDate(dateFrom, nameof(dateFrom));
+            var to = ParseDate(dateTo, nameof(dateTo));
 
-            await _breakageRepository.DeleteAsync(record);
-            await _breakageRepository.SaveAsync();
-            return true;
+            IReadOnlyCollection<string>? storeIds = await _access.GetVisibleStoreIdsAsync();
+            if (!string.IsNullOrWhiteSpace(storeId))
+            {
+                storeId = storeId.Trim();
+                if (storeIds != null && !storeIds.Contains(storeId, StringComparer.OrdinalIgnoreCase))
+                    throw BreakageException.Forbidden(EndPointsMessages.BreakageStoreOutOfScope);
+                storeIds = new[] { storeId };
+            }
+
+            // dateTo é inclusivo: created_at < dateTo + 1 dia.
+            return await _repository.SearchAsync(statuses, storeIds, from, to?.AddDays(1));
         }
 
-        private async Task<BreakageRecord> CreateAsync(BreakageRecordRequest request)
+        public async Task<List<BreakageHistoryResponse>> GetHistoryAsync(uint breakageId)
         {
-            if (request.Status is not (null or BreakageStatus.PENDENTE))
-                throw new ArgumentException(EndPointsMessages.BreakageMustStartPending);
+            var record = await LoadAsync(breakageId);
+            var profiles = await RequireAnyProfileAsync(ListProfiles);
 
-            var createdBy = RequireUser(request.CreatedBy, nameof(request.CreatedBy));
+            if (!profiles.HasFlag(BreakageProfile.ControlesInternos))
+                await RequireStoreAsync(record, BreakageProfile.GerenteLoja);
 
-            await EnsureProductExistsAsync(request.ProductId);
+            return await _repository.GetHistoryAsync(breakageId);
+        }
+
+        // ===================== Criação =====================
+
+        public async Task<BreakageResponse> CreateAsync(BreakageCreateRequest request)
+        {
+            var transition = BreakageTransitions.Create;
+            await RequireAnyProfileAsync(transition.Profile);
+
+            if (request.BreakageId is not (null or 0))
+                throw BreakageException.BadRequest(EndPointsMessages.BreakageCreateOnly);
+
+            var storeId = RequireText(request.StoreId, "storeId", 10);
+            if (!await _access.CanActOnStoreAsync(storeId, transition.Profile))
+                throw BreakageException.Forbidden(EndPointsMessages.BreakageStoreOutOfScope);
+
+            var productId = RequireText(request.ProductId, "productId", 10);
+            var reason = RequireText(request.Reason, "reason", MaxReasonLength);
+            var photoUrl = RequireText(request.PhotoUrl, "photoUrl", MaxTextLength);
+            var quantity = request.Quantity ?? 1;
+            if (quantity < 1)
+                throw BreakageException.Unprocessable(EndPointsMessages.BreakageQuantityInvalid);
+
+            var store = await _repository.GetStoreAsync(storeId);
+            if (store == null || !store.Active)
+                throw BreakageException.Unprocessable(EndPointsMessages.BreakageStoreInvalid);
+
+            if (!await _repository.ProductExistsAsync(productId))
+                throw BreakageException.Unprocessable(EndPointsMessages.ProductNotFound);
+
+            var me = await _access.GetCurrentUserAsync();
+            var now = DateTime.Now;
 
             var record = new BreakageRecord
             {
-                ProductId = request.ProductId,
-                Reason = request.Reason,
-                PhotoUrl = request.PhotoUrl,
-                Status = BreakageStatus.PENDENTE,
-                CreatedBy = createdBy,
-                CreatedAt = DateTime.Now,
+                StoreId = store.StoreId,
+                ProductId = productId,
+                Quantity = (uint)quantity,
+                UnitPrice = await _repository.GetUnitPriceAsync(productId, store.StoreId),
+                Reason = reason,
+                PhotoUrl = photoUrl,
+                Status = transition.To!.Value,
+                CreatedBy = me.Login,
+                CreatedByUserId = me.Id,
+                CreatedAt = now,
             };
 
-            if (request.Quantity is int quantity)
-                record.Quantity = (uint)quantity;
+            // Registro + evento CRIADO no mesmo SaveChanges (transação implícita).
+            record.History.Add(NewHistory(transition.Event, me, now));
 
-            await _breakageRepository.AddAsync(record);
+            await _repository.AddAsync(record);
+            await _repository.SaveAsync();
+
+            return (await _repository.GetResponseByIdAsync(record.BreakageId))!;
+        }
+
+        // ===================== Edição =====================
+
+        public async Task<BreakageResponse> EditAsync(uint breakageId, BreakageEditRequest request)
+        {
+            var transition = BreakageTransitions.Edit;
+            var record = await AuthorizeAsync(breakageId, transition);
+
+            var justification = ValidateReason(transition, request.Justification, EndPointsMessages.BreakageJustificationRequired)!;
+
+            var newQuantity = record.Quantity;
+            if (request.Quantity.HasValue)
+            {
+                if (request.Quantity.Value < 1)
+                    throw BreakageException.Unprocessable(EndPointsMessages.BreakageQuantityInvalid);
+                newQuantity = (uint)request.Quantity.Value;
+            }
+
+            var newPhotoUrl = record.PhotoUrl;
+            if (request.PhotoUrl != null)
+                newPhotoUrl = RequireText(request.PhotoUrl, "photoUrl", MaxTextLength);
+
+            var me = await _access.GetCurrentUserAsync();
+            var now = DateTime.Now;
+            var history = new List<BreakageHistory>();
+
+            if (newQuantity != record.Quantity)
+                history.Add(NewHistory(transition.Event, me, now, justification,
+                    FieldQuantity, record.Quantity.ToString(CultureInfo.InvariantCulture), newQuantity.ToString(CultureInfo.InvariantCulture)));
+
+            if (newPhotoUrl != record.PhotoUrl)
+                history.Add(NewHistory(transition.Event, me, now, justification,
+                    FieldPhotoUrl, record.PhotoUrl, newPhotoUrl));
+
+            if (history.Count == 0)
+                throw BreakageException.Unprocessable(EndPointsMessages.BreakageNothingChanged);
+
+            // Condição inclui os valores lidos: uma edição concorrente também gera 409.
+            var oldStatus = record.Status;
+            var oldQuantity = record.Quantity;
+            var oldPhotoUrl = record.PhotoUrl;
+
+            await ApplyCoreAsync(breakageId,
+                b => b.Status == oldStatus && b.Quantity == oldQuantity && b.PhotoUrl == oldPhotoUrl,
+                s => s.SetProperty(b => b.Quantity, newQuantity)
+                      .SetProperty(b => b.PhotoUrl, newPhotoUrl),
+                history);
+
+            // Recarrega: total_value é recalculado pelo banco.
+            return (await _repository.GetResponseByIdAsync(breakageId))!;
+        }
+
+        // ===================== Transições =====================
+
+        /// <summary>
+        /// Etapa decidida pelo status atual: PENDENTE_GERENTE exige GERENTE_LOJA;
+        /// PENDENTE_CI exige CONTROLES_INT. Status fora da fila do usuário → 409.
+        /// </summary>
+        public async Task<BreakageResponse> ApproveAsync(uint breakageId)
+        {
+            var record = await LoadAsync(breakageId);
+            var profiles = await _access.GetProfilesAsync();
+
+            var mine = BreakageTransitions.Approve.Where(t => profiles.HasFlag(t.Profile)).ToList();
+            if (mine.Count == 0)
+                throw BreakageException.Forbidden(EndPointsMessages.BreakageForbidden);
+
+            var storeAllowed = false;
+            foreach (var t in mine)
+                storeAllowed |= await _access.CanActOnStoreAsync(record.StoreId, t.Profile);
+            if (!storeAllowed)
+                throw BreakageException.Forbidden(EndPointsMessages.BreakageForbidden);
+
+            var transition = mine.FirstOrDefault(t => t.From.Contains(record.Status))
+                ?? throw BreakageException.Conflict(EndPointsMessages.BreakageNotInQueue);
+            await RequireStoreAsync(record, transition.Profile);
+
+            return await ApplyTransitionAsync(record, transition, null);
+        }
+
+        /// <summary>Reprovar (CONTROLES_INT): PENDENTE_CI → DEVOLVIDO. Motivo obrigatório.</summary>
+        public async Task<BreakageResponse> ReturnAsync(uint breakageId, BreakageReasonRequest? request) =>
+            await TransitionAsync(breakageId, BreakageTransitions.Return, request?.Reason);
+
+        /// <summary>Reenviar ao CI (GERENTE_LOJA): DEVOLVIDO → PENDENTE_CI. Observação opcional.</summary>
+        public async Task<BreakageResponse> ResubmitAsync(uint breakageId, BreakageReasonRequest? request) =>
+            await TransitionAsync(breakageId, BreakageTransitions.Resubmit, request?.Reason);
+
+        /// <summary>
+        /// Exclusão lógica (GERENTE_LOJA): PENDENTE_GERENTE ou DEVOLVIDO → EXCLUIDO. Motivo obrigatório.
+        /// O registro e o histórico permanecem no banco.
+        /// </summary>
+        public async Task<BreakageResponse> DeleteAsync(uint breakageId, BreakageReasonRequest? request) =>
+            await TransitionAsync(breakageId, BreakageTransitions.Delete, request?.Reason);
+
+        public async Task<BreakageWriteOffResult> WriteOffAsync(BreakageWriteOffRequest request)
+        {
+            var transition = BreakageTransitions.WriteOff;
+            await RequireAnyProfileAsync(transition.Profile);
+
+            if (request.Ids == null || request.Ids.Count == 0)
+                throw BreakageException.Unprocessable(EndPointsMessages.BreakageWriteOffIdsRequired);
+
+            var result = new BreakageWriteOffResult();
+
+            // Cada id é independente: falha em um não desfaz os outros.
+            foreach (var id in request.Ids.Distinct())
+            {
+                try
+                {
+                    var record = await AuthorizeAsync(id, transition);
+                    await ApplyTransitionCoreAsync(record, transition, null);
+                    result.Succeeded.Add(id);
+                }
+                catch (BreakageException ex)
+                {
+                    result.Failed.Add(new BreakageWriteOffFailure { Id = id, Message = ex.Message });
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, EndPointsMessages.LogErrorWriteOffBreakage, id);
+                    result.Failed.Add(new BreakageWriteOffFailure { Id = id, Message = EndPointsMessages.ErrorSave });
+                }
+            }
+
+            return result;
+        }
+
+        // ===================== Motor de transições =====================
+
+        private async Task<BreakageResponse> TransitionAsync(uint breakageId, BreakageTransition transition, string? reason)
+        {
+            var record = await AuthorizeAsync(breakageId, transition);
+            return await ApplyTransitionAsync(record, transition, reason);
+        }
+
+        /// <summary>404 → 403 (perfil) → 403 (loja) → 409 (fila).</summary>
+        private async Task<BreakageRecord> AuthorizeAsync(uint breakageId, BreakageTransition transition)
+        {
+            var record = await LoadAsync(breakageId);
+            await RequireAnyProfileAsync(transition.Profile);
+            await RequireStoreAsync(record, transition.Profile);
+
+            if (!transition.From.Contains(record.Status))
+                throw BreakageException.Conflict(EndPointsMessages.BreakageNotInQueue);
+
             return record;
         }
 
-        private async Task<BreakageRecord> UpdateAsync(BreakageRecordRequest request)
+        private async Task<BreakageResponse> ApplyTransitionAsync(BreakageRecord record, BreakageTransition transition, string? reason)
         {
-            var record = await _breakageRepository.GetByIdAsync(request.BreakageId!.Value)
-                ?? throw new KeyNotFoundException(EndPointsMessages.BreakageNotFound);
+            await ApplyTransitionCoreAsync(record, transition, reason);
+            return (await _repository.GetResponseByIdAsync(record.BreakageId))!;
+        }
 
-            var newStatus = request.Status ?? record.Status;
-            if (newStatus != record.Status && !_allowedTransitions[record.Status].Contains(newStatus))
-                throw new BreakageConflictException(string.Format(
-                    EndPointsMessages.BreakageInvalidTransition, record.Status, newStatus));
+        // 422 (motivo) → UPDATE ... WHERE status = <status lido> + histórico. O status lido já foi
+        // validado contra a fila (AuthorizeAsync), então equivale a "status IN (fila)" e ainda
+        // detecta qualquer mudança concorrente.
+        private async Task ApplyTransitionCoreAsync(BreakageRecord record, BreakageTransition transition, string? reason)
+        {
+            var text = ValidateReason(transition, reason, EndPointsMessages.BreakageReasonRequired);
+            var me = await _access.GetCurrentUserAsync();
+            var now = DateTime.Now;
+            var expected = record.Status;
 
-            // Os dados da quebra congelam após a análise: o que foi aprovado é o que será baixado.
-            if (record.Status == BreakageStatus.PENDENTE)
+            await ApplyCoreAsync(record.BreakageId,
+                b => b.Status == expected,
+                BuildSetters(transition, me, now, text),
+                new[] { NewHistory(transition.Event, me, now, text) });
+        }
+
+        private static Expression<Func<SetPropertyCalls<BreakageRecord>, SetPropertyCalls<BreakageRecord>>> BuildSetters(
+            BreakageTransition transition, CurrentUser me, DateTime now, string? reason)
+        {
+            var to = transition.To!.Value;
+
+            return (transition.Stamp, transition.SetsRejectionReason) switch
             {
-                await EnsureProductExistsAsync(request.ProductId);
+                (BreakageStamp.Manager, false) => s => s
+                    .SetProperty(b => b.Status, to)
+                    .SetProperty(b => b.ManagerReviewedBy, me.Login)
+                    .SetProperty(b => b.ManagerReviewedByUserId, me.Id)
+                    .SetProperty(b => b.ManagerReviewedAt, now),
 
-                record.ProductId = request.ProductId;
-                record.Reason = request.Reason;
-                record.PhotoUrl = request.PhotoUrl;
+                (BreakageStamp.Manager, true) => s => s
+                    .SetProperty(b => b.Status, to)
+                    .SetProperty(b => b.RejectionReason, reason)
+                    .SetProperty(b => b.ManagerReviewedBy, me.Login)
+                    .SetProperty(b => b.ManagerReviewedByUserId, me.Id)
+                    .SetProperty(b => b.ManagerReviewedAt, now),
 
-                if (request.Quantity is int quantity)
-                    record.Quantity = (uint)quantity;
-            }
+                (BreakageStamp.InternalControl, false) => s => s
+                    .SetProperty(b => b.Status, to)
+                    .SetProperty(b => b.IcReviewedBy, me.Login)
+                    .SetProperty(b => b.IcReviewedByUserId, me.Id)
+                    .SetProperty(b => b.IcReviewedAt, now),
 
-            if (newStatus != record.Status)
-                ApplyStatusChange(record, newStatus, request);
+                (BreakageStamp.InternalControl, true) => s => s
+                    .SetProperty(b => b.Status, to)
+                    .SetProperty(b => b.RejectionReason, reason)
+                    .SetProperty(b => b.IcReviewedBy, me.Login)
+                    .SetProperty(b => b.IcReviewedByUserId, me.Id)
+                    .SetProperty(b => b.IcReviewedAt, now),
 
-            return record;
+                (BreakageStamp.WrittenOff, false) => s => s
+                    .SetProperty(b => b.Status, to)
+                    .SetProperty(b => b.WrittenOffBy, me.Login)
+                    .SetProperty(b => b.WrittenOffByUserId, me.Id)
+                    .SetProperty(b => b.WrittenOffAt, now),
+
+                _ => throw new InvalidOperationException($"Transição sem setters definidos: {transition.Action}."),
+            };
         }
 
-        private static void ApplyStatusChange(
-            BreakageRecord record, BreakageStatus newStatus, BreakageRecordRequest request)
+        // UPDATE condicional + histórico numa transação explícita. 0 linhas → 409.
+        private async Task ApplyCoreAsync(
+            uint breakageId,
+            Expression<Func<BreakageRecord, bool>> expectedState,
+            Expression<Func<SetPropertyCalls<BreakageRecord>, SetPropertyCalls<BreakageRecord>>> setters,
+            IEnumerable<BreakageHistory> history)
         {
-            record.Status = newStatus;
-
-            switch (newStatus)
+            await using var transaction = await _repository.BeginTransactionAsync();
+            try
             {
-                case BreakageStatus.REJEITADO:
-                    record.RejectionReason = request.RejectionReason;
-                    record.ReviewedBy = RequireUser(request.ReviewedBy, nameof(request.ReviewedBy));
-                    record.ReviewedAt = DateTime.Now;
-                    break;
-                case BreakageStatus.APROVADO:
-                    record.ReviewedBy = RequireUser(request.ReviewedBy, nameof(request.ReviewedBy));
-                    record.ReviewedAt = DateTime.Now;
-                    break;
-                case BreakageStatus.BAIXADO:
-                    record.WrittenOffBy = RequireUser(request.WrittenOffBy, nameof(request.WrittenOffBy));
-                    record.WrittenOffAt = DateTime.Now;
-                    break;
+                if (await _repository.UpdateIfAsync(breakageId, expectedState, setters) == 0)
+                    throw BreakageException.Conflict(EndPointsMessages.BreakageChangedByOther);
+
+                foreach (var h in history)
+                    h.BreakageId = breakageId;
+
+                await _repository.AddHistoryAsync(history);
+                await _repository.SaveAsync();
+                await transaction.CommitAsync();
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                // Descarta o histórico pendente no contexto para não ser gravado num próximo SaveChanges
+                // (ex.: próximo id do writeoff em lote).
+                _repository.ClearTracking();
+                throw;
             }
         }
 
-        private static string RequireUser(string? user, string fieldName)
-        {
-            if (string.IsNullOrWhiteSpace(user))
-                throw new ArgumentException(string.Format(EndPointsMessages.BreakageUserRequired, fieldName));
+        // ===================== Apoio =====================
 
-            return user;
+        private async Task<BreakageProfile> RequireAnyProfileAsync(BreakageProfile required)
+        {
+            var profiles = await _access.GetProfilesAsync();
+            if ((profiles & required) == 0)
+                throw BreakageException.Forbidden(EndPointsMessages.BreakageForbidden);
+            return profiles;
         }
 
-        private async Task EnsureProductExistsAsync(string productId)
+        private async Task<BreakageRecord> LoadAsync(uint breakageId) =>
+            await _repository.GetSnapshotAsync(breakageId)
+                ?? throw BreakageException.NotFound(EndPointsMessages.BreakageNotFound);
+
+        private async Task RequireStoreAsync(BreakageRecord record, BreakageProfile asProfile)
         {
-            if (!await _breakageRepository.ProductExistsAsync(productId))
-                throw new KeyNotFoundException(EndPointsMessages.ProductNotFound);
+            if (!await _access.CanActOnStoreAsync(record.StoreId, asProfile))
+                throw BreakageException.Forbidden(EndPointsMessages.BreakageForbidden);
         }
+
+        /// <summary>Aplica a regra de motivo da transição. Retorna o texto (trim) ou null.</summary>
+        private static string? ValidateReason(BreakageTransition transition, string? value, string requiredMessage)
+        {
+            var text = string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+            if (transition.Reason == BreakageReasonRule.Required
+                && (text == null || text.Length < BreakageTransitions.MinReasonLength))
+                throw BreakageException.Unprocessable(requiredMessage);
+
+            if (transition.Reason == BreakageReasonRule.None)
+                return null;
+
+            if (text?.Length > MaxTextLength)
+                throw BreakageException.Unprocessable(string.Format(EndPointsMessages.BreakageFieldTooLong, "reason", MaxTextLength));
+
+            return text;
+        }
+
+        private static string RequireText(string? value, string field, int maxLength)
+        {
+            var text = value?.Trim();
+            if (string.IsNullOrEmpty(text))
+                throw BreakageException.Unprocessable(string.Format(EndPointsMessages.BreakageFieldRequired, field));
+            if (text.Length > maxLength)
+                throw BreakageException.Unprocessable(string.Format(EndPointsMessages.BreakageFieldTooLong, field, maxLength));
+            return text;
+        }
+
+        private static List<BreakageStatus>? ParseStatuses(string? status)
+        {
+            if (string.IsNullOrWhiteSpace(status)) return null;
+
+            var result = new List<BreakageStatus>();
+            foreach (var part in status.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                // Só aceita o nome exato (Enum.TryParse aceitaria números).
+                if (!Enum.GetNames<BreakageStatus>().Contains(part))
+                    throw BreakageException.BadRequest(string.Format(EndPointsMessages.BreakageInvalidStatus, part));
+                result.Add(Enum.Parse<BreakageStatus>(part));
+            }
+            return result;
+        }
+
+        private static DateTime? ParseDate(string? value, string field)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return null;
+
+            if (!DateTime.TryParseExact(value.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+                throw BreakageException.BadRequest(string.Format(EndPointsMessages.BreakageInvalidDate, field));
+            return date;
+        }
+
+        private static BreakageHistory NewHistory(
+            BreakageEvent evt, CurrentUser me, DateTime now,
+            string? justification = null, string? fieldName = null, string? oldValue = null, string? newValue = null) =>
+            new()
+            {
+                Event = evt,
+                FieldName = fieldName,
+                OldValue = oldValue,
+                NewValue = newValue,
+                Justification = justification,
+                CreatedBy = me.Login,
+                CreatedByUserId = me.Id,
+                CreatedAt = now,
+            };
     }
 }

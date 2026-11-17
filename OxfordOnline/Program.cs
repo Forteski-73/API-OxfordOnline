@@ -136,6 +136,8 @@ builder.Services.AddScoped<IKpiRepository, KpiRepository>();
 builder.Services.AddScoped<KpiService>();
 
 builder.Services.AddScoped<IBreakageRepository, BreakageRepository>();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<IBreakageAccessService, BreakageAccessService>();
 builder.Services.AddScoped<BreakageService>();
 
 // Integra��o com a API do S�nior

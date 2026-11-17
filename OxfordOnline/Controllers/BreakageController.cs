@@ -6,6 +6,10 @@ using OxfordOnline.Services;
 
 namespace OxfordOnline.Controllers
 {
+    /// <summary>
+    /// Registros de quebra. Perfis, lojas e fluxo de status são validados em BreakageService;
+    /// o usuário das ações vem sempre do token.
+    /// </summary>
     [ApiController]
     [ApiVersion("1.0")]
     [Route("v{version:apiVersion}/[controller]")]
@@ -21,98 +25,124 @@ namespace OxfordOnline.Controllers
         }
 
         /// <summary>
-        /// GET: v1/Breakage
-        /// Lista os registros de quebra criados nos últimos 3 meses, do mais recente para o mais antigo.
+        /// GET: v1/Breakage?status=&amp;storeId=&amp;dateFrom=&amp;dateTo=
+        /// Lista filtrada, restrita às lojas do usuário, do mais recente para o mais antigo.
+        /// status aceita lista separada por vírgula; datas yyyy-MM-dd inclusivas (created_at).
+        /// Sem status, EXCLUIDO não é retornado. Perfis: GERENTE_LOJA (suas lojas) e CONTROLES_INT (todas).
         /// </summary>
         [Authorize]
         [HttpGet]
-        public async Task<IActionResult> GetRecentBreakages()
-        {
-            try
-            {
-                var records = await _breakageService.GetRecentBreakagesAsync();
-                return Ok(records);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, EndPointsMessages.ErrorGettingBreakages);
-                return StatusCode(500, new
-                {
-                    message = EndPointsMessages.ErrorGettingBreakages,
-                    error = ex.InnerException?.Message ?? ex.Message
-                });
-            }
-        }
+        public Task<IActionResult> GetBreakages(
+            [FromQuery] string? status,
+            [FromQuery] string? storeId,
+            [FromQuery] string? dateFrom,
+            [FromQuery] string? dateTo) =>
+            HandleAsync(async () => Ok(await _breakageService.SearchAsync(status, storeId, dateFrom, dateTo)),
+                EndPointsMessages.ErrorGettingBreakages);
+
+        /// <summary>
+        /// GET: v1/Breakage/{breakageId}/history
+        /// Linha do tempo do registro em ordem cronológica (mais antigo primeiro).
+        /// Perfis: GERENTE_LOJA (suas lojas) e CONTROLES_INT. Funciona também para EXCLUIDO.
+        /// </summary>
+        [Authorize]
+        [HttpGet("{breakageId}/history")]
+        public Task<IActionResult> GetHistory(uint breakageId) =>
+            HandleAsync(async () => Ok(await _breakageService.GetHistoryAsync(breakageId)),
+                EndPointsMessages.ErrorGettingBreakages);
 
         /// <summary>
         /// POST: v1/Breakage
-        /// Insere um registro de quebra (sem BreakageId) ou atualiza um existente (com BreakageId).
+        /// Cria um registro (breakageId deve ser 0) com status PENDENTE_GERENTE. ESTOQUISTA ou GERENTE_LOJA,
+        /// em loja de user_store.
         /// </summary>
         [Authorize]
         [HttpPost]
-        public async Task<IActionResult> CreateOrUpdateBreakage([FromBody] BreakageRecordRequest request)
-        {
-            try
-            {
-                var (record, created) = await _breakageService.CreateOrUpdateBreakageAsync(request);
-
-                return StatusCode(created ? StatusCodes.Status201Created : StatusCodes.Status200OK, new
-                {
-                    message = created ? EndPointsMessages.SucessSave : EndPointsMessages.UpdateOk,
-                    data = record
-                });
-            }
-            catch (ArgumentException ex)
-            {
-                return BadRequest(new { message = ex.Message });
-            }
-            catch (KeyNotFoundException ex)
-            {
-                return NotFound(new { message = ex.Message });
-            }
-            catch (BreakageConflictException ex)
-            {
-                return Conflict(new { message = ex.Message });
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, EndPointsMessages.LogErrorSavingBreakage);
-                return StatusCode(500, new
-                {
-                    message = EndPointsMessages.ErrorSave,
-                    error = ex.InnerException?.Message ?? ex.Message
-                });
-            }
-        }
+        public Task<IActionResult> CreateBreakage([FromBody] BreakageCreateRequest request) =>
+            HandleAsync(async () => StatusCode(StatusCodes.Status201Created, await _breakageService.CreateAsync(request)),
+                EndPointsMessages.LogErrorSavingBreakage);
 
         /// <summary>
-        /// DELETE: v1/Breakage/{breakageId}
-        /// Exclui um registro de quebra. Registros com status BAIXADO não podem ser excluídos.
+        /// POST: v1/Breakage/{breakageId}/edit
+        /// Edita quantity e/ou photoUrl (PENDENTE_GERENTE ou DEVOLVIDO), com justificativa. Só GERENTE_LOJA.
         /// </summary>
         [Authorize]
-        [HttpDelete("{breakageId}")]
-        public async Task<IActionResult> DeleteBreakage(uint breakageId)
+        [HttpPost("{breakageId}/edit")]
+        public Task<IActionResult> EditBreakage(uint breakageId, [FromBody] BreakageEditRequest request) =>
+            HandleAsync(async () => Ok(await _breakageService.EditAsync(breakageId, request)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        /// <summary>
+        /// POST: v1/Breakage/{breakageId}/approve
+        /// Aprova a etapa da fila do usuário, decidida pelo status atual:
+        /// PENDENTE_GERENTE → PENDENTE_CI (GERENTE_LOJA) ou PENDENTE_CI → APROVADO (CONTROLES_INT).
+        /// Status fora da fila do usuário → 409.
+        /// </summary>
+        [Authorize]
+        [HttpPost("{breakageId}/approve")]
+        public Task<IActionResult> ApproveBreakage(uint breakageId) =>
+            HandleAsync(async () => Ok(await _breakageService.ApproveAsync(breakageId)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        /// <summary>
+        /// POST: v1/Breakage/{breakageId}/return
+        /// Reprovar: PENDENTE_CI → DEVOLVIDO (CONTROLES_INT). reason obrigatório (mínimo 10 caracteres).
+        /// Pode se repetir em ciclos (returnCount).
+        /// </summary>
+        [Authorize]
+        [HttpPost("{breakageId}/return")]
+        public Task<IActionResult> ReturnBreakage(uint breakageId, [FromBody] BreakageReasonRequest request) =>
+            HandleAsync(async () => Ok(await _breakageService.ReturnAsync(breakageId, request)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        /// <summary>
+        /// POST: v1/Breakage/{breakageId}/resubmit
+        /// Reenviar ao CI após reprovação: DEVOLVIDO → PENDENTE_CI (GERENTE_LOJA). reason opcional.
+        /// </summary>
+        [Authorize]
+        [HttpPost("{breakageId}/resubmit")]
+        public Task<IActionResult> ResubmitBreakage(uint breakageId, [FromBody(EmptyBodyBehavior = Microsoft.AspNetCore.Mvc.ModelBinding.EmptyBodyBehavior.Allow)] BreakageReasonRequest? request) =>
+            HandleAsync(async () => Ok(await _breakageService.ResubmitAsync(breakageId, request)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        /// <summary>
+        /// POST: v1/Breakage/writeoff
+        /// Baixa em lote (APROVADO → BAIXADO), só CONTROLES_INT. Cada id é independente;
+        /// retorna 200 mesmo com falhas parciais.
+        /// </summary>
+        [Authorize]
+        [HttpPost("writeoff")]
+        public Task<IActionResult> WriteOffBreakages([FromBody] BreakageWriteOffRequest request) =>
+            HandleAsync(async () => Ok(await _breakageService.WriteOffAsync(request)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        /// <summary>
+        /// POST: v1/Breakage/{breakageId}/delete
+        /// Exclusão lógica (PENDENTE_GERENTE ou DEVOLVIDO → EXCLUIDO), só GERENTE_LOJA. reason obrigatório.
+        /// O registro e o histórico permanecem no banco.
+        /// </summary>
+        [Authorize]
+        [HttpPost("{breakageId}/delete")]
+        public Task<IActionResult> DeleteBreakage(uint breakageId, [FromBody] BreakageReasonRequest request) =>
+            HandleAsync(async () => Ok(await _breakageService.DeleteAsync(breakageId, request)),
+                EndPointsMessages.LogErrorSavingBreakage);
+
+        // Erros de negócio viram { message } com o código definido no serviço; o resto é 500.
+        private async Task<IActionResult> HandleAsync(Func<Task<IActionResult>> action, string errorMessage)
         {
             try
             {
-                var deleted = await _breakageService.DeleteBreakageAsync(breakageId);
-                if (!deleted)
-                    return NotFound(new { message = EndPointsMessages.BreakageNotFound });
-
-                return Ok(new { message = EndPointsMessages.DeleteOk });
+                return await action();
             }
-            catch (BreakageConflictException ex)
+            catch (BreakageException ex)
             {
-                return Conflict(new { message = ex.Message });
+                return StatusCode(ex.StatusCode, new { message = ex.Message });
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, EndPointsMessages.LogErrorDeletingBreakage, breakageId);
-                return StatusCode(500, new
-                {
-                    message = EndPointsMessages.ErrorDel,
-                    error = ex.InnerException?.Message ?? ex.Message
-                });
+                // O detalhe (SQL, tabelas) fica só no log; o cliente recebe a mensagem genérica.
+                _logger.LogError(ex, errorMessage);
+                return StatusCode(500, new { message = errorMessage });
             }
         }
     }
