@@ -70,6 +70,10 @@ namespace OxfordOnline.Services
             if (existingInventory == null) return false;
 
             // Lógica de Serviço: Altera apenas o status
+            var finalizado = InventoryStatus.Finalizado.ToString();
+            if (newStatus == finalizado && existingInventory.InventStatus != finalizado)
+                existingInventory.InventFinished = BrasiliaTime.Now;
+
             existingInventory.InventStatus = newStatus;
 
             // Marca para atualização (método de baixo nível)
@@ -78,6 +82,17 @@ namespace OxfordOnline.Services
             // Persiste
             await _inventoryRepository.SaveAsync();
             return true;
+        }
+
+        // Atualiza SOMENTE o campo invent_last_download (não chama Update(), então o EF só envia essa coluna)
+        public async Task<DateTime?> UpdateInventoryLastDownloadAsync(string inventCode)
+        {
+            var existingInventory = await _inventoryRepository.GetInventoryByCodeAsync(inventCode);
+            if (existingInventory == null) return null;
+
+            existingInventory.InventLastDownload = BrasiliaTime.Now;
+            await _inventoryRepository.SaveAsync();
+            return existingInventory.InventLastDownload;
         }
 
         public async Task<int> GetProductCountAsync() =>

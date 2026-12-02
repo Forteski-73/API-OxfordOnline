@@ -5,6 +5,12 @@ namespace OxfordOnline.Models.Dto
     {
         public int? Quantity { get; set; }
 
+        /// <summary>Pires do conjunto (0 = não é conjunto). Deve ser consistente com CupQuantity.</summary>
+        public int? SaucerQuantity { get; set; }
+
+        /// <summary>Xícaras do conjunto (0 = não é conjunto). Deve ser consistente com SaucerQuantity.</summary>
+        public int? CupQuantity { get; set; }
+
         public string? PhotoUrl { get; set; }
 
         // Obrigatória, com no mínimo 10 caracteres.

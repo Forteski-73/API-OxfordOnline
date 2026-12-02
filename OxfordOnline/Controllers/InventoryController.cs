@@ -205,6 +205,31 @@ namespace OxfordOnline.Controllers
             }
         }
 
+        // PUT: Atualiza apenas a data/hora do último download do inventário (inventory.invent_last_download)
+        [Authorize]
+        [HttpPut("Inventory/{inventCode}/LastDownload")]
+        public async Task<IActionResult> UpdateInventoryLastDownload(string inventCode)
+        {
+            try
+            {
+                var lastDownload = await _inventoryService.UpdateInventoryLastDownloadAsync(inventCode);
+
+                if (lastDownload == null)
+                    return NotFound("Inventário não encontrado.");
+
+                return Ok(new
+                {
+                    message = $"Data do último download do inventário {inventCode} atualizada com sucesso.",
+                    inventCode,
+                    inventLastDownload = lastDownload
+                });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, $"Erro inesperado ao atualizar último download: {ex.Message}");
+            }
+        }
+
         // -----------------------------------------------------------------------------------------------------------------
         // --------- MÉTODOS PARA INVENTORY RECORD (tabela 'inventory_record') ---------------------------------------------
         // -----------------------------------------------------------------------------------------------------------------

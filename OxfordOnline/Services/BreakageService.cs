@@ -21,7 +21,17 @@ namespace OxfordOnline.Services
         private const int MaxTextLength = 500;
         private const int MaxReasonLength = 200;
         private const string FieldQuantity = "quantity";
+        private const string FieldSaucerQuantity = "saucer_quantity";
+        private const string FieldCupQuantity = "cup_quantity";
         private const string FieldPhotoUrl = "photo_url";
+
+        /// <summary>Regra do CHECK do banco: ambos 0 (avulso) ou ambos &gt; 0 (conjunto). Retorna o pires validado.</summary>
+        private static uint ValidateSetQuantity(int saucer, int cup)
+        {
+            if (saucer < 0 || cup < 0 || (saucer == 0) != (cup == 0))
+                throw BreakageException.Unprocessable(EndPointsMessages.BreakageSetQuantityInvalid);
+            return (uint)saucer;
+        }
 
         private const BreakageProfile ListProfiles = BreakageProfile.GerenteLoja | BreakageProfile.ControlesInternos;
         private const BreakageProfile AnyProfile = BreakageProfile.Estoquista | ListProfiles;
@@ -106,6 +116,9 @@ namespace OxfordOnline.Services
             if (quantity < 1)
                 throw BreakageException.Unprocessable(EndPointsMessages.BreakageQuantityInvalid);
 
+            var saucerQuantity = ValidateSetQuantity(request.SaucerQuantity ?? 0, request.CupQuantity ?? 0);
+            var cupQuantity = (uint)(request.CupQuantity ?? 0);
+
             var store = await _repository.GetStoreAsync(storeId);
             if (store == null || !store.Active)
                 throw BreakageException.Unprocessable(EndPointsMessages.BreakageStoreInvalid);
@@ -121,6 +134,8 @@ namespace OxfordOnline.Services
                 StoreId = store.StoreId,
                 ProductId = productId,
                 Quantity = (uint)quantity,
+                SaucerQuantity = saucerQuantity,
+                CupQuantity = cupQuantity,
                 UnitPrice = await _repository.GetUnitPriceAsync(productId, store.StoreId),
                 Reason = reason,
                 PhotoUrl = photoUrl,
@@ -156,6 +171,15 @@ namespace OxfordOnline.Services
                 newQuantity = (uint)request.Quantity.Value;
             }
 
+            var newSaucer = record.SaucerQuantity;
+            var newCup = record.CupQuantity;
+            if (request.SaucerQuantity.HasValue || request.CupQuantity.HasValue)
+            {
+                newSaucer = ValidateSetQuantity(request.SaucerQuantity ?? (int)record.SaucerQuantity,
+                                                request.CupQuantity ?? (int)record.CupQuantity);
+                newCup = (uint)(request.CupQuantity ?? (int)record.CupQuantity);
+            }
+
             var newPhotoUrl = record.PhotoUrl;
             if (request.PhotoUrl != null)
                 newPhotoUrl = RequireText(request.PhotoUrl, "photoUrl", MaxTextLength);
@@ -168,6 +192,14 @@ namespace OxfordOnline.Services
                 history.Add(NewHistory(transition.Event, me, now, justification,
                     FieldQuantity, record.Quantity.ToString(CultureInfo.InvariantCulture), newQuantity.ToString(CultureInfo.InvariantCulture)));
 
+            if (newSaucer != record.SaucerQuantity)
+                history.Add(NewHistory(transition.Event, me, now, justification,
+                    FieldSaucerQuantity, record.SaucerQuantity.ToString(CultureInfo.InvariantCulture), newSaucer.ToString(CultureInfo.InvariantCulture)));
+
+            if (newCup != record.CupQuantity)
+                history.Add(NewHistory(transition.Event, me, now, justification,
+                    FieldCupQuantity, record.CupQuantity.ToString(CultureInfo.InvariantCulture), newCup.ToString(CultureInfo.InvariantCulture)));
+
             if (newPhotoUrl != record.PhotoUrl)
                 history.Add(NewHistory(transition.Event, me, now, justification,
                     FieldPhotoUrl, record.PhotoUrl, newPhotoUrl));
@@ -178,11 +210,16 @@ namespace OxfordOnline.Services
             // Condição inclui os valores lidos: uma edição concorrente também gera 409.
             var oldStatus = record.Status;
             var oldQuantity = record.Quantity;
+            var oldSaucer = record.SaucerQuantity;
+            var oldCup = record.CupQuantity;
             var oldPhotoUrl = record.PhotoUrl;
 
             await ApplyCoreAsync(breakageId,
-                b => b.Status == oldStatus && b.Quantity == oldQuantity && b.PhotoUrl == oldPhotoUrl,
+                b => b.Status == oldStatus && b.Quantity == oldQuantity && b.PhotoUrl == oldPhotoUrl
+                     && b.SaucerQuantity == oldSaucer && b.CupQuantity == oldCup,
                 s => s.SetProperty(b => b.Quantity, newQuantity)
+                      .SetProperty(b => b.SaucerQuantity, newSaucer)
+                      .SetProperty(b => b.CupQuantity, newCup)
                       .SetProperty(b => b.PhotoUrl, newPhotoUrl),
                 history);
 

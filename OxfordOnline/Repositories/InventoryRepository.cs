@@ -5,6 +5,7 @@ using OxfordOnline.Data;
 using OxfordOnline.Models;
 using OxfordOnline.Models.Dto;
 using OxfordOnline.Models.Dtos;
+using OxfordOnline.Services;
 using OxfordOnline.Repositories.Interfaces; // Usa a interface unificada
 using System;
 using System.Collections.Generic;
@@ -334,6 +335,9 @@ namespace OxfordOnline.Repositories
             if (existingInventory == null || string.IsNullOrWhiteSpace(existingInventory.InventCode))
             {
                 // Tenta INSERIR
+                inventory.InventFinished = inventory.InventStatus == InventoryStatus.Finalizado.ToString()
+                    ? BrasiliaTime.Now
+                    : null;
                 await AddInventoryAsync(inventory);
             }
             else
@@ -345,6 +349,11 @@ namespace OxfordOnline.Repositories
                 existingInventory.InventName = inventory.InventName;
                 existingInventory.InventSector = inventory.InventSector;
                 existingInventory.InventUser = inventory.InventUser;
+                // Ao passar para 'Finalizado', registra a data/hora (Brasília)
+                var finalizado = InventoryStatus.Finalizado.ToString();
+                if (inventory.InventStatus == finalizado && existingInventory.InventStatus != finalizado)
+                    existingInventory.InventFinished = BrasiliaTime.Now;
+
                 existingInventory.InventStatus = inventory.InventStatus;
                 existingInventory.InventTotal = inventory.InventTotal;
 

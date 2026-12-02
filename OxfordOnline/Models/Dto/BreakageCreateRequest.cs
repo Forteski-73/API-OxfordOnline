@@ -15,6 +15,12 @@ namespace OxfordOnline.Models.Dto
 
         public int? Quantity { get; set; }
 
+        /// <summary>Pires do conjunto. Omitido/0 = não é conjunto; se informado, CupQuantity também deve ser &gt; 0.</summary>
+        public int? SaucerQuantity { get; set; }
+
+        /// <summary>Xícaras do conjunto. Omitido/0 = não é conjunto; se informado, SaucerQuantity também deve ser &gt; 0.</summary>
+        public int? CupQuantity { get; set; }
+
         public string? Reason { get; set; }
 
         public string? PhotoUrl { get; set; }

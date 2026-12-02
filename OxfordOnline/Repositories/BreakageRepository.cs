@@ -29,6 +29,8 @@ namespace OxfordOnline.Repositories
             ProductId = b.ProductId,
             ProductName = b.Product!.ProductName,
             Quantity = b.Quantity,
+            SaucerQuantity = b.SaucerQuantity,
+            CupQuantity = b.CupQuantity,
             UnitPrice = b.UnitPrice,
             TotalValue = b.TotalValue,
             Reason = b.Reason,

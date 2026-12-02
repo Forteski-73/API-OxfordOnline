@@ -59,6 +59,7 @@ namespace OxfordOnline.Resources
         public const string BreakageStoreOutOfScope = "Loja fora do escopo do usuário.";
         public const string BreakageStoreInvalid = "Loja inexistente ou inativa.";
         public const string BreakageQuantityInvalid = "A quantidade deve ser maior ou igual a 1.";
+        public const string BreakageSetQuantityInvalid = "Para conjunto, informe pires e xícaras maiores que 0; para item avulso, ambos devem ser 0.";
         public const string BreakageFieldRequired = "O campo {0} é obrigatório.";
         public const string BreakageFieldTooLong = "O campo {0} deve ter no máximo {1} caracteres.";
         public const string BreakageReasonRequired = "O motivo é obrigatório e deve ter no mínimo 10 caracteres.";

@@ -25,6 +25,13 @@ namespace OxfordOnline.Models
         [Column("quantity")]
         public uint Quantity { get; set; } = 1;
 
+        // Conjunto pires + xícara: ambos 0 (não é conjunto) ou ambos > 0 (CHECK ck_breakage_saucer_cup).
+        [Column("saucer_quantity")]
+        public uint SaucerQuantity { get; set; }
+
+        [Column("cup_quantity")]
+        public uint CupQuantity { get; set; }
+
         // Preço unitário no momento do registro. Nulo em registros antigos.
         [Column("unit_price")]
         public decimal? UnitPrice { get; set; }

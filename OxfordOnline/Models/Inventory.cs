@@ -68,6 +68,14 @@ namespace OxfordOnline.Models
         [Column("invent_total")]
         public decimal InventTotal { get; set; }
 
+        // Corresponde a `invent_finished` DATETIME NULL DEFAULT NULL (preenchido ao passar para 'Finalizado')
+        [Column("invent_finished")]
+        public DateTime? InventFinished { get; set; }
+
+        // Corresponde a `invent_last_download` DATETIME NULL DEFAULT NULL
+        [Column("invent_last_download")]
+        public DateTime? InventLastDownload { get; set; }
+
 
         // --- PROPRIEDADES DE NAVEGAÇÃO ---
 

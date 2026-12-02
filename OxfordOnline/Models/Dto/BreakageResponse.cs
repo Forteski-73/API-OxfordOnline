@@ -11,6 +11,8 @@ namespace OxfordOnline.Models.Dto
         public string ProductId { get; set; } = string.Empty;
         public string? ProductName { get; set; }
         public uint Quantity { get; set; }
+        public uint SaucerQuantity { get; set; }
+        public uint CupQuantity { get; set; }
         public decimal? UnitPrice { get; set; }
         public decimal? TotalValue { get; set; }
         public string Reason { get; set; } = string.Empty;
