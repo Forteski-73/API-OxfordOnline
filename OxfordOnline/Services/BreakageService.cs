@@ -25,10 +25,10 @@ namespace OxfordOnline.Services
         private const string FieldCupQuantity = "cup_quantity";
         private const string FieldPhotoUrl = "photo_url";
 
-        /// <summary>Regra do CHECK do banco: ambos 0 (avulso) ou ambos &gt; 0 (conjunto). Retorna o pires validado.</summary>
+        /// <summary>Lança erro apenas quando pires e xícara são ambos 0. Retorna o pires.</summary>
         private static uint ValidateSetQuantity(int saucer, int cup)
         {
-            if (saucer < 0 || cup < 0 || (saucer == 0) != (cup == 0))
+            if (saucer == 0 && cup == 0)
                 throw BreakageException.Unprocessable(EndPointsMessages.BreakageSetQuantityInvalid);
             return (uint)saucer;
         }
