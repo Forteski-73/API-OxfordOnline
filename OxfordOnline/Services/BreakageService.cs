@@ -25,14 +25,6 @@ namespace OxfordOnline.Services
         private const string FieldCupQuantity = "cup_quantity";
         private const string FieldPhotoUrl = "photo_url";
 
-        /// <summary>Lança erro apenas quando pires e xícara são ambos 0. Retorna o pires.</summary>
-        private static uint ValidateSetQuantity(int saucer, int cup)
-        {
-            if (saucer == 0 && cup == 0)
-                throw BreakageException.Unprocessable(EndPointsMessages.BreakageSetQuantityInvalid);
-            return (uint)saucer;
-        }
-
         private const BreakageProfile ListProfiles = BreakageProfile.GerenteLoja | BreakageProfile.ControlesInternos;
         private const BreakageProfile AnyProfile = BreakageProfile.Estoquista | ListProfiles;
 
@@ -116,7 +108,7 @@ namespace OxfordOnline.Services
             if (quantity < 1)
                 throw BreakageException.Unprocessable(EndPointsMessages.BreakageQuantityInvalid);
 
-            var saucerQuantity = ValidateSetQuantity(request.SaucerQuantity ?? 0, request.CupQuantity ?? 0);
+            var saucerQuantity = (uint)(request.SaucerQuantity ?? 0);
             var cupQuantity = (uint)(request.CupQuantity ?? 0);
 
             var store = await _repository.GetStoreAsync(storeId);
@@ -175,8 +167,7 @@ namespace OxfordOnline.Services
             var newCup = record.CupQuantity;
             if (request.SaucerQuantity.HasValue || request.CupQuantity.HasValue)
             {
-                newSaucer = ValidateSetQuantity(request.SaucerQuantity ?? (int)record.SaucerQuantity,
-                                                request.CupQuantity ?? (int)record.CupQuantity);
+                newSaucer = (uint)(request.SaucerQuantity ?? (int)record.SaucerQuantity);
                 newCup = (uint)(request.CupQuantity ?? (int)record.CupQuantity);
             }
 
